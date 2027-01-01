@@ -40,6 +40,8 @@ STARVE_STEPS = 150          # no pellet eaten for this long -> Pac-Man gives up 
 N_IN = 39                                # numbers produced by Game.features() per step
 LAYERS = [12, 24, 16, 8, 1]              # input, 3 hidden layers, output score
 FIT_TIME = 3.0                           # fitness reward per step survived (on top of score)
+FIT_GHOST = 200.0                        # extra fitness per blue ghost eaten (on top of its 200-1600 points)
+FIT_LEVEL = 500.0                        # extra fitness per cleared level
 
 # Next generation: [0] best brain unchanged, [1] best brain with a little mutation, rest bred
 CLONE_MUTATION = (0.03, 0.03)   # (rate, sigma) for the mutated copy of the best brain
@@ -47,10 +49,45 @@ PARENT_POOL = 12            # children are bred from this many top brains
 # (rate, sigma) of the mutation: children cycle through coarse, medium and fine settings
 MUTATIONS = [(0.10, 0.30), (0.05, 0.10), (0.03, 0.03)]
 
-FRIGHT_STEPS = 50           # how long ghosts stay edible after a power pellet
-GHOST_SPEED = 0.8           # tiles per step (Pac-Man moves 1.0)
-FRIGHT_SPEED = 0.5
-MODES = [(True, 50), (False, 150), (True, 50), (False, 150), (True, 40), (False, 10 ** 9)]  # (scatter?, steps)
+# Ghost rules of the arcade original.  A step is one Pac-Man tile, so its duration in game
+# seconds depends on Pac-Man's current speed; all ghost timers below are in game seconds.
+FULL_SPEED = 75.75 / 8      # tiles per second at "100 %" speed
+EYES_SPEED = 1.5            # eaten ghost on its way home
+LEAVE_SPEED = 0.5           # ghost coming out of the house
+FLASH_SECS = 2.0            # blue ghosts flash this long before they recover
+# blue time per level (from level 19 on: ghosts only turn around)
+FRIGHT_SECS = [6, 5, 4, 3, 2, 5, 2, 2, 1, 5, 2, 1, 1, 3, 1, 1, 0, 1]
+ARCADE_DOTS = 244           # dot counts below are for the arcade maze and get scaled to this one
+
+
+def level_rules(level):
+    """Arcade difficulty table: speeds (fraction of FULL_SPEED), timers and dot limits."""
+    if level == 1:
+        r = dict(pac=.80, pac_eat=.71, ghost=.75, tunnel=.40, elroy=(.80, .85),
+                 pac_fr=.90, pac_fr_eat=.79, ghost_fr=.50)
+        modes = [7, 20, 7, 20, 5, 20, 5]
+    elif level <= 4:
+        r = dict(pac=.90, pac_eat=.79, ghost=.85, tunnel=.45, elroy=(.90, .95),
+                 pac_fr=.95, pac_fr_eat=.83, ghost_fr=.55)
+        modes = [7, 20, 7, 20, 5, 1033, 1 / 60]
+    else:
+        r = dict(pac=1.0, pac_eat=.87, ghost=.95, tunnel=.50, elroy=(1.0, 1.05),
+                 pac_fr=1.0, pac_fr_eat=.87, ghost_fr=.60)
+        if level >= 21:
+            r.update(pac=.90, pac_eat=.79)
+        modes = [5, 20, 5, 20, 5, 1037, 1 / 60]
+    r["modes"] = modes + [float("inf")]                 # scatter, chase, scatter, ... chase forever
+    r["fright"] = FRIGHT_SECS[level - 1] if level <= len(FRIGHT_SECS) else 0
+    # Blinky speeds up ("Cruise Elroy") when this many dots are left, and again at half of it
+    for last, dots in ((1, 20), (2, 30), (5, 40), (8, 50), (11, 60), (14, 80), (18, 100), (10 ** 9, 120)):
+        if level <= last:
+            r["elroy_dots"] = dots
+            break
+    # dots eaten before Pinky, Inky and Clyde leave; or no dot eaten for release_secs
+    r["release"] = {1: (0, 0, 30, 60), 2: (0, 0, 0, 50)}.get(level, (0, 0, 0, 0))
+    r["release_secs"] = 4 if level <= 4 else 3
+    return r
+
 
 SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "best_brain.npy")
 
@@ -174,7 +211,8 @@ DIST = _M["dist"]
 GNBR = _M["ghost_nbrs"]
 PEN_DOT0 = _M["pen_dot"]
 PEN_POW0 = _M["pen_pow"]
-N_DOTS = int((PEN_DOT0 == 0).sum())
+N_DOTS = int((PEN_DOT0 == 0).sum() + (PEN_POW0 == 0).sum())     # power pellets count too
+DOT_SCALE = N_DOTS / ARCADE_DOTS
 START_CID = CID[START[1]][START[0]]
 HOUSE_Y = next(iter(HOUSE))[1]
 DOOR_X, DOOR_Y = DOOR
@@ -183,15 +221,17 @@ EXIT_Y = DOOR_Y - 1
 # --------------------------------------------------------------------------
 # Game
 # --------------------------------------------------------------------------
-G_HOUSE, G_LEAVING, G_OUT = 0, 1, 2
-GHOST_CORNERS = [(W - 2, 1), (1, 1), (W - 2, H - 2), (1, H - 2)]
-GHOST_RELEASE = [0, 10, 40, 80]
+G_HOUSE, G_LEAVING, G_OUT, G_EYES = 0, 1, 2, 3
+BLINKY, PINKY, INKY, CLYDE = 0, 1, 2, 3
+GHOST_CORNERS = [(W - 3, -3), (2, -3), (W - 1, H + 1), (0, H + 1)]   # outside the maze, so they circle
+TUNNEL = {(x, HOUSE_Y) for x in range(W) if x < 4 or x >= W - 4}    # ghosts are slow in here
+NO_UP = {(x, y) for x in (DOOR_X - 1, DOOR_X + 1) for y in (EXIT_Y, START[1])}   # no turning up here
 GHOST_START = [(DOOR_X, EXIT_Y), (DOOR_X, HOUSE_Y), (DOOR_X - 1, HOUSE_Y), (DOOR_X + 1, HOUSE_Y)]
 
 
 
 class Ghost:
-    __slots__ = ("kind", "x", "y", "px", "py", "dx", "dy", "state", "release", "fright", "acc", "rev")
+    __slots__ = ("kind", "x", "y", "px", "py", "dx", "dy", "state", "dots", "fright", "acc", "rev")
 
     def __init__(self, kind):
         self.kind = kind
@@ -199,7 +239,7 @@ class Ghost:
         self.px, self.py = self.x, self.y
         self.dx, self.dy = -1, 0
         self.state = G_OUT if kind == 0 else G_HOUSE
-        self.release = GHOST_RELEASE[kind]
+        self.dots = 0                   # dots eaten while first in line to leave the house
         self.fright = False
         self.acc = 0.0
         self.rev = False
@@ -241,8 +281,10 @@ class Game:
         self.combo = 0
         self.since_eat = 0
         self.mode_i = 0
-        self.mode_t = MODES[0][1]
-        self.scatter = MODES[0][0]
+        self.rules = level_rules(self.level)
+        self.mode_t = self.rules["modes"][0]
+        self.scatter = True
+        self.no_dot_t = 0.0
         self.ghosts = [Ghost(k) for k in range(4)]
         self.last_action = -1
 
@@ -256,7 +298,7 @@ class Game:
 
         danger, edible = [], []
         for g in self.ghosts:
-            if g.state == G_HOUSE:
+            if g.state in (G_HOUSE, G_EYES):
                 continue
             gc = CID[g.y][g.x]
             if gc >= 0:
@@ -265,7 +307,8 @@ class Game:
         f = np.zeros(N_IN, dtype=np.float32)
         f[0:4] = legal
 
-        dp = np.where(legal, (dn + self.pen_dot).min(axis=1), BIG)
+        food = self.pen_dot if self.pen_dot.min() == 0 else self.pen_pow   # only power pellets left?
+        dp = np.where(legal, (dn + food).min(axis=1), BIG)
         m = dp.min()
         if m < BIG / 2:
             f[4:8] = dp == m                            # step that leads to nearest pellet
@@ -278,7 +321,7 @@ class Game:
             f[16:20] = np.where(legal, 1.0 / (1.0 + dn[:, edible].min(axis=1)), 0.0)
         f[20:24] = np.where(legal, 1.0 / (1.0 + (dn + self.pen_pow).min(axis=1)), 0.0)
 
-        f[24] = self.fright_t / FRIGHT_STEPS
+        f[24] = self.fright_t / FRIGHT_SECS[0]
         f[26] = self.dots_left / N_DOTS
 
         if self.last_action >= 0:
@@ -306,42 +349,82 @@ class Game:
             self.cell = int(nb)
             self.x, self.y = CELLS[self.cell]
             self.dir = PAC_DIRS[action]
-        self._eat()
+        ate = self._eat()
 
         self._collide()
         if not self.alive:
             return
 
-        if self.fright_t > 0:
-            self.fright_t -= 1
-            if self.fright_t == 0:
+        r = self.rules
+        blue = self.fright_t > 0
+        pac_speed = r[("pac_fr_eat" if ate else "pac_fr") if blue else ("pac_eat" if ate else "pac")]
+        dt = 1.0 / (FULL_SPEED * pac_speed)             # game seconds this step took
+        if blue:                                        # the scatter/chase clock stands still
+            self.fright_t -= dt
+            if self.fright_t <= 0:
+                self.fright_t = 0
                 for g in self.ghosts:
                     g.fright = False
-        self.mode_t -= 1
-        if self.mode_t <= 0 and self.mode_i + 1 < len(MODES):
-            self.mode_i += 1
-            self.scatter, self.mode_t = MODES[self.mode_i]
-            for g in self.ghosts:
-                g.rev = True
+        else:
+            self.mode_t -= dt
+            if self.mode_t <= 0:
+                self.mode_i += 1
+                self.scatter = self.mode_i % 2 == 0
+                self.mode_t += r["modes"][self.mode_i]
+                self._turn_ghosts()
+        self._release_ghosts(0.0 if ate else dt)
 
         for g in self.ghosts:
-            g.acc += FRIGHT_SPEED if g.fright else GHOST_SPEED
-            if g.acc >= 1.0:
+            g.acc += FULL_SPEED * self._ghost_speed(g) * dt
+            while g.acc >= 1.0:
                 g.acc -= 1.0
                 self._move_ghost(g)
-        self._collide()
-        if not self.alive:
-            return
+                self._collide()
+                if not self.alive:
+                    return
 
         if STARVE_STEPS and self.since_eat > STARVE_STEPS:
             self.alive, self.cause = False, "starved"
 
+    def _turn_ghosts(self):
+        for g in self.ghosts:
+            if g.state != G_EYES:
+                g.rev = True
+
+    def _release_ghosts(self, dt):
+        """Only the first ghost in line counts dots; a pause in the eating also lets it out."""
+        self.no_dot_t = self.no_dot_t + dt if dt else 0.0
+        for g in self.ghosts:
+            if g.state != G_HOUSE:
+                continue
+            if g.dots < self.rules["release"][g.kind] * DOT_SCALE:
+                if self.no_dot_t < self.rules["release_secs"]:
+                    return
+                self.no_dot_t = 0.0
+            g.state = G_LEAVING
+
+    def _ghost_speed(self, g):
+        r = self.rules
+        if g.state == G_EYES:
+            return EYES_SPEED
+        if g.state != G_OUT:
+            return LEAVE_SPEED
+        if (g.x, g.y) in TUNNEL:
+            return r["tunnel"]
+        if g.fright:
+            return r["ghost_fr"]
+        if g.kind == BLINKY:
+            limit = r["elroy_dots"] * DOT_SCALE
+            if self.dots_left <= limit:
+                return r["elroy"][self.dots_left <= limit / 2]
+        return r["ghost"]
+
     def _eat(self):
+        """Eat what is on this cell; True if there was anything."""
         c = self.cell
         self.since_eat += 1
         if self.pen_dot[c] == 0:
             self.pen_dot[c] = BIG
-            self.dots_left -= 1
             self.pellets_eaten += 1
             self.score += 10
             self.since_eat = 0
@@ -351,26 +434,33 @@ class Game:
             self.score += 50
             self.since_eat = 0
             self.eaten.append(c)
-            self.fright_t = FRIGHT_STEPS
+            self.fright_t = self.rules["fright"]
             self.combo = 0
+            self._turn_ghosts()
             for g in self.ghosts:
-                if g.state != G_HOUSE:
-                    g.fright = True
-                    g.rev = True
+                if g.state != G_EYES:
+                    g.fright = self.fright_t > 0
+        else:
+            return False
+        self.dots_left -= 1
+        for g in self.ghosts:
+            if g.state == G_HOUSE:
+                g.dots += 1
+                break
         if self.dots_left == 0:                         # level cleared: fresh maze, score is kept
             self.pen_dot = PEN_DOT0.copy()
             self.pen_pow = PEN_POW0.copy()
             self.dots_left = N_DOTS
-            self.score += 500
             self.level += 1
             self.refilled = True
             self.eaten.clear()
             self._reset_actors()
+        return True
 
     def _collide(self):
         px, py = self.x, self.y
         for g in self.ghosts:
-            if g.state == G_HOUSE:
+            if g.state in (G_HOUSE, G_EYES):
                 continue
             hit = (g.x == px and g.y == py) or \
                   ((g.x, g.y) == self.pprev and (g.px, g.py) == (px, py))
@@ -380,18 +470,23 @@ class Game:
                 self.score += 200 * (2 ** self.combo)
                 self.combo += 1
                 self.ghosts_eaten += 1
-                g.x, g.y = DOOR_X, HOUSE_Y
-                g.px, g.py = g.x, g.y
-                g.state, g.fright = G_HOUSE, False
-                g.release = self.t + 20
+                g.state, g.fright, g.rev = G_EYES, False, False
             else:
                 self.alive, self.cause = False, "caught"
                 return
 
     def _move_ghost(self, g):
         if g.state == G_HOUSE:
-            if self.t >= g.release:
-                g.state = G_LEAVING
+            return
+        if g.state == G_EYES:                           # shortest way home, then in through the door
+            if g.x == DOOR_X and EXIT_Y <= g.y <= HOUSE_Y:
+                g.y += 1
+                if g.y >= HOUSE_Y:
+                    g.y = HOUSE_Y
+                    g.state = G_HOUSE
+            else:
+                home = CID[EXIT_Y][DOOR_X]
+                self._go(g, min(GNBR[(g.x, g.y)], key=lambda o: DIST[CID[o[1]][o[0]], home]))
             return
         if g.state == G_LEAVING:
             if g.y == HOUSE_Y and g.x != DOOR_X:
@@ -401,7 +496,8 @@ class Game:
                 if g.y <= EXIT_Y:
                     g.y = EXIT_Y
                     g.state = G_OUT
-                    g.dx, g.dy = 0, -1
+                    g.dx, g.dy = (1 if g.rev else -1), 0    # goes left, or right if told to turn
+                    g.rev = False
             return
 
         allopts = GNBR[(g.x, g.y)]
@@ -412,10 +508,12 @@ class Game:
                 self._go(g, back[0])
                 return
         opts = [o for o in allopts if not (o[2] == -g.dx and o[3] == -g.dy)] or allopts
-        rng = self.rng
-        if g.fright or (g.kind == 2 and rng.random() < 0.35):
-            self._go(g, rng.choice(opts))
+        if g.fright:                                    # random direction, else first open one
+            d = self.rng.choice(GHOST_DIRS)
+            self._go(g, next((o for o in opts if o[2:] == d), opts[0]))
             return
+        if (g.x, g.y) in NO_UP:
+            opts = [o for o in opts if o[3] != -1] or opts
         tx, ty = self._target(g)
         best, bd = opts[0], 1e9
         for o in opts:
@@ -429,17 +527,28 @@ class Game:
         g.x, g.y, g.dx, g.dy = o
 
     def _target(self, g):
-        if self.scatter:
+        elroy = g.kind == BLINKY and self.dots_left <= self.rules["elroy_dots"] * DOT_SCALE
+        if self.scatter and not elroy:
             return GHOST_CORNERS[g.kind]
-        if g.kind == 1:
-            return self.x + 4 * self.dir[0], self.y + 4 * self.dir[1]
-        if g.kind == 3 and (g.x - self.x) ** 2 + (g.y - self.y) ** 2 < 64:
-            return GHOST_CORNERS[3]
+        if g.kind == PINKY:
+            return self._ahead(4)
+        if g.kind == INKY:                              # Blinky -> 2 ahead of Pac-Man, doubled
+            ax, ay = self._ahead(2)
+            b = self.ghosts[BLINKY]
+            return 2 * ax - b.x, 2 * ay - b.y
+        if g.kind == CLYDE and (g.x - self.x) ** 2 + (g.y - self.y) ** 2 < 64:
+            return GHOST_CORNERS[CLYDE]
         return self.x, self.y
+
+    def _ahead(self, n):
+        """The cell n tiles ahead of Pac-Man, including the arcade bug: up is also n to the left."""
+        dx, dy = self.dir
+        return self.x + n * (dx - (dy == -1)), self.y + n * dy
 
     @property
     def fitness(self):
-        return self.score + FIT_TIME * self.t
+        return (self.score + FIT_TIME * self.t + FIT_GHOST * self.ghosts_eaten
+                + FIT_LEVEL * (self.level - 1))
 
 
 # --------------------------------------------------------------------------
@@ -669,8 +778,12 @@ class Renderer:
         r = c / 2 - 0.5
         for gh in g.ghosts:
             cx, cy = ox + gh.x * c + c / 2, oy + gh.y * c + c / 2
+            if gh.state == G_EYES:
+                for ex in (cx - r / 2, cx + r / 2):
+                    pg.draw.circle(self.screen, (245, 245, 245), (ex, cy), max(1.5, r / 2.5))
+                continue
             if gh.fright:
-                col = (245, 245, 245) if (g.fright_t <= 15 and g.t % 2) else (40, 60, 255)
+                col = (245, 245, 245) if (g.fright_t <= FLASH_SECS and g.t % 2) else (40, 60, 255)
             else:
                 col = self.GHOST_COLORS[gh.kind]
             pg.draw.rect(self.screen, col, (cx - r, cy - r, 2 * r, 2 * r + 0.5),
@@ -716,14 +829,23 @@ class Renderer:
 # --------------------------------------------------------------------------
 # Main loops
 # --------------------------------------------------------------------------
-def save_brain(genome):
-    np.save(SAVE_FILE, genome)
+def save_brain(genome, fitness):
+    """The file holds the genome followed by the fitness it reached."""
+    np.save(SAVE_FILE, np.append(genome, np.float32(fitness)))
+
+
+def load_brain():
+    """(genome, fitness) of the saved brain, or (None, 0) if there is none."""
+    if not os.path.exists(SAVE_FILE):
+        return None, 0.0
+    data = np.load(SAVE_FILE).astype(np.float32)
+    return data[:N_GENES], float(data[N_GENES]) if len(data) > N_GENES else 0.0
 
 
 def initial_population(rng, resume):
     pop = random_population(rng)
-    if resume and os.path.exists(SAVE_FILE):
-        best = np.load(SAVE_FILE).astype(np.float32)
+    best, _ = load_brain()
+    if resume and best is not None:
         pop[0] = best
         for i in range(1, len(pop)):
             pop[i] = best + (rng.random(N_GENES) < 0.05) * rng.normal(0, 0.1, N_GENES)
@@ -734,7 +856,7 @@ def initial_population(rng, resume):
 def run_headless(gens, resume):
     rng = np.random.default_rng()
     pop = initial_population(rng, resume)
-    all_best = -1.0
+    _, all_best = load_brain()                          # only a better brain replaces the saved one
     for n in range(1, gens + 1):
         t0 = time.perf_counter()
         gen = Generation(pop, random.randrange(1 << 30))
@@ -744,7 +866,7 @@ def run_headless(gens, resume):
         b = int(fit.argmax())
         if fit[b] > all_best:
             all_best = float(fit[b])
-            save_brain(pop[b])
+            save_brain(pop[b], all_best)
         best = gen.games[b]
         print(f"gen {n:3d}  best {fit.max():7.1f}  avg {fit.mean():6.1f}  "
               f"pellets {best.pellets_eaten:3d} ghosts {best.ghosts_eaten}  steps {gen.t:3d}  "
@@ -774,7 +896,7 @@ def run_gui(resume):
 
     info = dict(gen=1, last_best=0.0, last_avg=0.0, all_best=0.0, history=[], speed_label="1x",
                 paused=False)
-    all_best_genome = None
+    all_best_genome, info["all_best"] = load_brain()    # only a better brain replaces the saved one
 
     def start(pop):
         g = Generation(pop, random.randrange(1 << 30))
@@ -785,7 +907,7 @@ def run_gui(resume):
     force_end = False
     running = True
     while running:
-        frame_dt = clock.tick(60) / 1000.0
+        frame_dt = clock.tick(0 if speed is None and not paused else 60) / 1000.0      # MAX: no waiting
         for e in pg.event.get():
             if e.type == pg.QUIT:
                 running = False
@@ -799,7 +921,7 @@ def run_gui(resume):
                 elif e.key == pg.K_n:
                     force_end = True
                 elif e.key == pg.K_s and all_best_genome is not None:
-                    save_brain(all_best_genome)
+                    save_brain(all_best_genome, info["all_best"])
 
         info["speed_label"] = "MAX" if speed is None else f"{speed}x"
         info["paused"] = paused
@@ -821,7 +943,7 @@ def run_gui(resume):
                     if fit[b] > info["all_best"]:
                         info["all_best"] = float(fit[b])
                         all_best_genome = gen.pop[b].copy()
-                        save_brain(all_best_genome)
+                        save_brain(all_best_genome, info["all_best"])
                     info["last_best"], info["last_avg"] = float(fit.max()), float(fit.mean())
                     info["history"].append((info["last_best"], info["last_avg"]))
                     pop = evolve(gen.pop, fit, rng)

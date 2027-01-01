@@ -44,8 +44,9 @@ reached. A round is 64 steps of all games followed by some learning.
 **Saving.** The network is saved every 10 rounds, and only replaces one that was trained for a
 shorter time.
 
-**Results.** In four training runs from scratch, the best games had reached level 25-27 after about
-150 rounds (6-7 minutes), with 4-5 deaths per 100 cleared levels. A saved brain of engine 1 got to
+**Results.** Four training runs from scratch, 330 rounds (13-14 minutes) each: the best single game
+reached level 54, 52, 52 and 38, on one life. That is the best of 50 games; the average running game
+was on level 14-27 at the end, and 3-5 games were lost per 100 cleared levels. A saved brain of engine 1 got to
 level 1.4 on average over 200 games. From level 21 on the ghosts never turn blue, so everything is
 predictable.
 

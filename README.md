@@ -10,11 +10,12 @@ pip install -r requirements.txt
 python pacman_ai.py                 # watch it train
 python pacman_ai.py --headless 100  # train without a window
 python pacman_ai.py --engine 2      # start with engine 2 (look-ahead)
+python pacman_ai.py --engine 2 --watch   # one big game while all games train
 python pacman_ai.py --play          # watch engine 2's saved network, no learning
 python pacman_ai.py --resume        # go on from the saved brain (works with both engines)
 ```
 
-Controls: `1`-`5` speed, `SPACE` pause, `E` switch engine, `N` next generation, `S` save best brain, `ESC` quit.
+Controls: `1`-`5` speed, `SPACE` pause, `E` switch engine, `V` one/all games, `N` next generation, `S` save best brain, `ESC` quit.
 
 ## Two engines
 | | Engine 1 (default) | Engine 2 |
@@ -26,6 +27,10 @@ Controls: `1`-`5` speed, `SPACE` pause, `E` switch engine, `N` next generation, 
 | Saved in | `best_brain.npy` | `best_lookahead.npz` |
 
 `E` switches while the game runs; each engine keeps its progress until you quit.
+
+`V` shows one big game at a speed you can follow (`1`-`5`), while all 50 games train at full speed in
+the background. It is an extra game, played by engine 2's network as it is being trained, or by
+engine 1's best brain so far.
 
 ## Engine 2: look-ahead + backpropagation
 **Planning.** An exact copy of the game rules in numpy advances thousands of positions at once, so

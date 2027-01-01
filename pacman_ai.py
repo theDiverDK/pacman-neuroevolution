@@ -18,12 +18,14 @@ Controls
     SPACE       pause
     N           end the current generation now (engine 1)
     E           switch between engine 1 (evolution) and engine 2 (look-ahead)
+    V           show one big game (always the newest brain) while all games train at full speed
     S           save the best brain seen so far
     ESC / Q     quit
 
 Run:   python pacman_ai.py            (add --resume to go on from the saved brain)
        python pacman_ai.py --engine 2      (start with engine 2)
        python pacman_ai.py --play          (watch the saved network of engine 2, no learning)
+       python pacman_ai.py --engine 2 --watch   (start with one big game, see V)
        python pacman_ai.py --headless 30   (train 30 generations/rounds, no window)
 """
 import argparse
@@ -183,13 +185,16 @@ class Renderer:
         pg.display.set_caption("Neuroevolution Pac-Man")
         self.font = pg.font.SysFont("consolas,dejavusansmono,couriernew", 15)
         self.small = pg.font.SysFont("consolas,dejavusansmono,couriernew", max(9, cell + 2))
-        self.base = self._build_base()
+        self.base = self._build_base(cell)
+        self.big = max(cell, min((self.height - self.HUD - 2 * self.GAP) // H, self.width // W))
+        self.big_base = self._build_base(self.big)
+        self.large = pg.font.SysFont("consolas,dejavusansmono,couriernew", 26)
         self.views = []
         self.text_cache = {}
 
-    def _build_base(self):
-        pg, c = self.pg, self.cell
-        s = pg.Surface((self.bw, self.bh))
+    def _build_base(self, c):
+        pg = self.pg
+        s = pg.Surface((W * c, H * c))
         s.fill((0, 0, 0))
         fill, edge = (14, 14, 80), (70, 90, 255)
         for y in range(H):
@@ -224,10 +229,10 @@ class Renderer:
             surf = self.base.copy()
             self.views.append({"surf": surf, "dead": False})
         for g, v in zip(gen.games, self.views):
-            self._draw_pellets(v["surf"], g)
+            self._draw_pellets(v["surf"], g, self.cell)
 
-    def _draw_pellets(self, surf, g):
-        pg, c = self.pg, self.cell
+    def _draw_pellets(self, surf, g, c):
+        pg = self.pg
         for i, (x, y) in enumerate(CELLS):
             if g.pen_dot[i] == 0:
                 pg.draw.circle(surf, (255, 220, 190), (x * c + c // 2, y * c + c // 2), max(1, c // 6))
@@ -258,7 +263,7 @@ class Renderer:
             if g.refilled:
                 g.refilled = False
                 surf.blit(self.base, (0, 0))
-                self._draw_pellets(surf, g)
+                self._draw_pellets(surf, g, c)
             if g.eaten:
                 for cid in g.eaten:
                     x, y = CELLS[cid]
@@ -277,7 +282,7 @@ class Renderer:
             scr.blit(surf, (ox, oy))
 
             if g.alive:
-                self._draw_actors(g, ox, oy)
+                self._draw_actors(g, ox, oy, c)
             scr.blit(self._text("s", str(g.score) if g.level == 1 else f"L{g.level} {g.score}", self.small, (255, 255, 255) if g.alive else (150, 150, 150)),
                      (ox + 2, oy))
             if i == leader:
@@ -285,11 +290,38 @@ class Renderer:
 
         self._draw_hud(gen, info)
 
-    def _draw_actors(self, g, ox, oy):
-        pg, c = self.pg, self.cell
+    def draw_one(self, eng, demo, info, part):
+        """One big game.  part: how far (0-1) the figures are on their way to their new places."""
+        pg, scr, c, g = self.pg, self.screen, self.big, demo.game
+        scr.fill((8, 8, 14))
+        surf = self.big_base.copy()
+        self._draw_pellets(surf, g, c)
+        ox, oy = (self.width - W * c) // 2, self.HUD + self.GAP
+        scr.blit(surf, (ox, oy))
+        scr.set_clip((ox, oy, W * c, H * c))
+        self._draw_actors(g, ox, oy, c, part if g.alive else 1.0)
+        scr.set_clip(None)
+        if not g.alive:
+            x0, y0 = ox + g.x * c, oy + g.y * c
+            pg.draw.line(scr, (255, 60, 60), (x0, y0), (x0 + c, y0 + c), 5)
+            pg.draw.line(scr, (255, 60, 60), (x0 + c, y0), (x0, y0 + c), 5)
+        for i, (t, col) in enumerate([(f"Level {g.level}", (255, 235, 0)), (f"{g.score}", (255, 255, 255)),
+                                      (f"best level {info['shown_best']}", (120, 130, 150))]):
+            scr.blit(self._text("big", t, self.large, col), (24, oy + 12 + i * 36))
+        self._draw_hud(eng, info)
+
+    def _draw_actors(self, g, ox, oy, c, part=1.0):
+        pg = self.pg
+
+        def place(x, y, px, py):
+            """Pixel centre between the previous and the new cell (no gliding through the tunnel)."""
+            if abs(x - px) + abs(y - py) <= 2:
+                x, y = px + (x - px) * part, py + (y - py) * part
+            return ox + x * c + c / 2, oy + y * c + c / 2
+
         r = c / 2 - 0.5
         for gh in g.ghosts:
-            cx, cy = ox + gh.x * c + c / 2, oy + gh.y * c + c / 2
+            cx, cy = place(gh.x, gh.y, gh.px, gh.py)
             if gh.state == G_EYES:
                 for ex in (cx - r / 2, cx + r / 2):
                     pg.draw.circle(self.screen, (245, 245, 245), (ex, cy), max(1.5, r / 2.5))
@@ -300,7 +332,7 @@ class Renderer:
                 col = self.GHOST_COLORS[gh.kind]
             pg.draw.rect(self.screen, col, (cx - r, cy - r, 2 * r, 2 * r + 0.5),
                          border_top_left_radius=int(r), border_top_right_radius=int(r))
-        cx, cy = ox + g.x * c + c / 2, oy + g.y * c + c / 2
+        cx, cy = place(g.x, g.y, *g.pprev)
         pg.draw.circle(self.screen, (255, 235, 0), (cx, cy), r)
         if g.t % 2 == 0:
             dx, dy = g.dir
@@ -314,7 +346,7 @@ class Renderer:
         pg, scr = self.pg, self.screen
         l1, l2 = gen.hud()
         l1 += f"   speed {info['speed_label']}{'  [PAUSED]' if info['paused'] else ''}"
-        l3 = "1-5 speed | SPACE pause | E switch engine | N next generation | S save best brain | ESC quit"
+        l3 = "1-5 speed | SPACE pause | E switch engine | V one/all games | N next generation | S save best brain | ESC quit"
         for i, (t, col) in enumerate([(l1, (255, 235, 0)), (l2, (220, 220, 220)), (l3, (120, 130, 150))]):
             scr.blit(self._text("h%d" % i, t, self.font, col), (10, 6 + i * 20))
 
@@ -359,6 +391,27 @@ def initial_population(rng, resume):
     return pop
 
 
+class EvolutionDemo(Generation):
+    @property
+    def game(self):
+        return self.games[0]
+
+
+class LookaheadDemo:
+    def __init__(self, net, rng):
+        self.planner = Planner(net, rng)
+        self.game = Game(int(rng.integers(1 << 30)))
+        self.plans = [[]]
+
+    def step(self):
+        g = self.game
+        self.planner.plan([g], self.plans)
+        before = g.level, g.fright_t > 0
+        g.step(self.plans[0].pop(0))
+        if (g.level, g.fright_t > 0) != before:
+            self.plans = [[]]
+
+
 class EvolutionEngine:
     """Engine 1: generations of 50 small brains, bred from the best ones."""
 
@@ -397,6 +450,11 @@ class EvolutionEngine:
         self.history.append((float(fit.max()), float(fit.mean())))
         self.round += 1
         self._start(evolve(self.gen.pop, fit, self.rng))
+
+    def demo(self):
+        """A game to show, played by the best brain so far."""
+        best = self.gen.pop[0] if self.best_genome is None else self.best_genome
+        return EvolutionDemo(best[None], random.randrange(1 << 30))
 
     def save(self):
         if self.best_genome is not None:
@@ -507,6 +565,10 @@ class LookaheadEngine:
     def next_round(self):
         pass                                            # rounds have a fixed length here
 
+    def demo(self):
+        """A game to show, played by the network as it is being trained."""
+        return LookaheadDemo(self.steady, self.rng)
+
     def save(self):
         """Only a longer trained network replaces the saved one."""
         if self.trained > self.saved_rounds:
@@ -529,7 +591,7 @@ def run_headless(rounds, eng):
         print(f"{eng.summary}  {time.perf_counter() - t0:4.1f}s", flush=True)
 
 
-def run_gui(resume, engine, play=False, workers=1):
+def run_gui(resume, engine, play=False, workers=1, watch=False):
     try:
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
@@ -551,7 +613,8 @@ def run_gui(resume, engine, play=False, workers=1):
     paused = False
     step_dt = 1.0 / STEP_HZ
     accum = 0.0
-    info = {}
+    info = {"shown_best": 1}
+    demo, demo_accum, dead_for = None, 0.0, 0.0         # the one big game (V)
 
     running = True
     while running:
@@ -572,6 +635,10 @@ def run_gui(resume, engine, play=False, workers=1):
                         engines[engine] = make(engine)
                     eng = engines[engine]
                     eng.fresh = True
+                    demo, info["shown_best"] = None, 1
+                elif e.key == pg.K_v:
+                    watch = not watch
+                    eng.fresh = True
                 elif e.key == pg.K_n:
                     eng.next_round()
                 elif e.key == pg.K_s:
@@ -580,9 +647,26 @@ def run_gui(resume, engine, play=False, workers=1):
         info["speed_label"] = "MAX" if speed is None else f"{speed}x"
         info["paused"] = paused
 
+        if watch and demo is None:
+            demo, demo_accum, dead_for = eng.demo(), 0.0, 0.0
+        if watch and not paused:
+            if demo.game.alive:
+                demo_accum += min(frame_dt, 0.1) * (speed or 50)
+                while demo_accum >= step_dt and demo.game.alive:
+                    demo_accum -= step_dt
+                    demo.step()
+                info["shown_best"] = max(info["shown_best"], demo.game.level)
+            else:
+                dead_for += frame_dt
+                if dead_for > 1.5:                      # seconds
+                    demo, demo_accum, dead_for = eng.demo(), 0.0, 0.0
+
         if not paused:
             t0 = time.perf_counter()
-            if speed is None:
+            if watch:                                   # train as fast as the picture allows
+                budget = 0.012
+                n_steps = 10 ** 9
+            elif speed is None:
                 budget = 0.035
                 n_steps = 10 ** 9
             else:
@@ -597,10 +681,13 @@ def run_gui(resume, engine, play=False, workers=1):
                 if result or time.perf_counter() - t0 > budget:
                     break
 
-        if eng.fresh:
-            ren.new_generation(eng)
-            eng.fresh = False
-        ren.draw(eng, info)
+        if watch:
+            ren.draw_one(eng, demo, info, min(demo_accum / step_dt, 1.0))
+        else:
+            if eng.fresh:
+                ren.new_generation(eng)
+                eng.fresh = False
+            ren.draw(eng, info)
         pg.display.flip()
     pg.quit()
 
@@ -611,6 +698,8 @@ if __name__ == "__main__":
     ap.add_argument("--engine", type=int, choices=(1, 2),
                     help="1 = evolution (default), 2 = look-ahead with a network trained by backpropagation")
     ap.add_argument("--play", action="store_true", help="engine 2: only play, with the saved network")
+    ap.add_argument("--watch", action="store_true",
+                    help="show one big game while all games train at full speed (V switches)")
     ap.add_argument("--headless", type=int, metavar="ROUNDS",
                     help="train without a window for this many generations (engine 2: rounds)")
     ap.add_argument("--workers", type=int, metavar="N", default=max(1, min(8, (os.cpu_count() or 1) - 2)),
@@ -625,4 +714,4 @@ if __name__ == "__main__":
         run_headless(args.headless, LookaheadEngine(args.resume, args.play, args.workers) if number == 2
                      else EvolutionEngine(args.resume))
     else:
-        run_gui(args.resume, number, args.play, args.workers)
+        run_gui(args.resume, number, args.play, args.workers, args.watch)

@@ -1,3 +1,4 @@
 __pycache__/
 best_brain.npy
+best_backprop.npz
 exp/

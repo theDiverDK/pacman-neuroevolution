@@ -9,15 +9,21 @@ time limit: clearing all pellets starts a fresh level (score is kept) and the ga
 goes on until the Pac-Man is caught.  When every Pac-Man is dead the best brains are
 crossed over and slightly mutated to form the next generation.
 
+That is engine 1.  Engine 2 plays the same game with a bigger network that is trained by
+backpropagation instead (reinforcement learning, see backprop.py): all 50 games share one
+network, and a game that ends is replaced by a new one at once.
+
 Controls
     1 2 3 4 5   speed 1x / 2x / 5x / 20x / MAX
     SPACE       pause
-    N           end the current generation now
-    S           save the best brain seen so far (best_brain.npy)
+    N           end the current generation now (engine 1)
+    E           switch between engine 1 (evolution) and engine 2 (backpropagation)
+    S           save the best brain seen so far
     ESC / Q     quit
 
-Run:   python pacman_ai.py            (add --resume to seed from best_brain.npy)
-       python pacman_ai.py --headless 30   (train 30 generations, no window)
+Run:   python pacman_ai.py            (add --resume to go on from the saved brain)
+       python pacman_ai.py --engine 2      (start with engine 2)
+       python pacman_ai.py --headless 30   (train 30 generations/rounds, no window)
 """
 import argparse
 import os
@@ -27,6 +33,8 @@ import time
 from collections import deque
 
 import numpy as np
+
+from backprop import PPO
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -90,6 +98,12 @@ def level_rules(level):
 
 
 SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "best_brain.npy")
+
+# Engine 2 (backpropagation)
+PPO_FILE = os.path.join(os.path.dirname(SAVE_FILE), "best_backprop.npz")
+LEVEL_REWARD = 500.0        # in points, on top of the score
+DEATH_REWARD = -500.0
+RECORD_GAMES = 200          # its record is the average score of this many games in a row
 
 # --------------------------------------------------------------------------
 # Maze
@@ -552,6 +566,144 @@ class Game:
 
 
 # --------------------------------------------------------------------------
+# Inputs for engine 2
+# --------------------------------------------------------------------------
+def _ghost_distances():
+    """Steps from (cell, heading) to every cell for a ghost, which never turns round."""
+    n = len(CELLS)
+    d = np.full((n, 4, n), 99.0, dtype=np.float32)
+    d[np.arange(n), :, np.arange(n)] = 0
+    while True:
+        new = d.copy()
+        for heading in range(4):
+            for a in range(4):
+                if a != BACK[heading]:
+                    ok = NBR[:, a] >= 0
+                    new[ok, heading] = np.minimum(new[ok, heading], 1 + d[NBR[ok, a], a])
+        if (new == d).all():
+            return d
+        d = new
+
+
+BACK = [1, 0, 3, 2]                                     # opposite of each action
+GHOST_DIST = _ghost_distances()
+JUNCTION = (NBR >= 0).sum(axis=1) > 2
+NBR_PAD = np.where(NBR >= 0, NBR, len(CELLS))           # walls point to an extra cell, always False
+Q_IN = 57
+LOOKAHEAD = 30                                          # steps
+
+
+def _inputs(g, X, legal):
+    """Fill X (4, Q_IN), one row per direction, except for the escape inputs (see net_inputs).
+    Returns the cell each direction leads to and when a ghost can be at each cell, in steps."""
+    f = g.features()
+    nb = NBR[g.cell]
+    legal[:] = nb >= 0
+    to = np.where(legal, nb, g.cell)
+    dn = DIST[to]
+    for k, o in enumerate((0, 4, 8, 12, 16, 20, 27, 31, 35)):
+        X[:, k] = f[o:o + 4]                            # the inputs of engine 1
+    X[:, 9:12] = f[24:27]
+
+    r = g.rules
+    pac = (r["pac"] + r["pac_eat"]) / 2
+    arrival = np.full(len(CELLS), 99.0, dtype=np.float32)
+    danger, blue = [], []
+    for k, h in enumerate(g.ghosts):
+        if h.state not in (G_OUT, G_LEAVING):
+            continue
+        cell = CID[h.y][h.x]
+        if cell >= 0:
+            d = dn[:, cell]
+            (blue if h.fright else danger).append(cell)
+            X[:, (16 if h.fright else 12) + k] = 1 / (1 + d)
+            nx, ny = (h.x + h.dx) % W, h.y + h.dy
+            ahead = CID[ny][nx] if 0 <= ny < H else -1
+            if ahead >= 0:
+                X[:, 20 + k] = (d - DIST[ahead, to]) / (1 + d / 4)     # coming closer or leaving
+        if h.fright:
+            continue
+        if h.state == G_LEAVING:
+            t = GHOST_DIST[CID[EXIT_Y][DOOR_X], 2] + h.y - EXIT_Y
+            speed = r["ghost"]
+        else:
+            heading = PAC_DIRS.index((h.dx, h.dy))
+            t = GHOST_DIST[cell, BACK[heading] if h.rev else heading]
+            speed = r["ghost"] if (h.x, h.y) in TUNNEL else g._ghost_speed(h)
+        t = (t - h.acc / 2) * (pac / speed)
+        np.minimum(arrival, t, out=arrival)
+        X[:, 24 + k] = 1 / (1 + np.maximum(t[to], 0))
+
+    dots, power = g.pen_dot == 0, g.pen_pow == 0
+    X[:, 28] = ((dn < 4) & dots).sum(axis=1) / 8
+    X[:, 29] = ((dn < 10) & dots).sum(axis=1) / 30
+    if blue:                                            # can a blue ghost be reached in time?
+        t = g.fright_t * FULL_SPEED * r["pac_fr"]
+        X[:, 30] = np.clip((t - dn[:, blue].min(axis=1)) / 20, -1, 1)
+        X[:, 31] = g.combo / 4
+    X[:, 32] = len(blue) / 4
+    X[:, 33] = sum(h.state not in (G_OUT, G_LEAVING) for h in g.ghosts) / 4
+    X[:, 34] = g.scatter
+    X[:, 35] = min(g.mode_t, 20) / 20
+    X[:, 36] = min(g.mode_t, 2) / 2                     # the ghosts are about to turn round
+    X[:, 37] = r["fright"] / 6
+    X[:, 38] = power.sum() / 4
+    X[:, 39] = g.since_eat / 150
+    X[:, 40] = min(g.level, 6) / 6
+    X[:, 41] = r["ghost"] / r["pac"]
+    X[:, 42] = g.dots_left <= r["elroy_dots"] * DOT_SCALE
+    X[:, 43] = g.x / W
+    X[:, 44] = g.y / H
+    X[:2, 45] = 1                                       # vertical
+    return to, arrival, dots, power
+
+
+def net_inputs(games):
+    """Inputs (games, 4, Q_IN) and legal moves (games, 4) for the networks of engine 2."""
+    n, nc = len(games), len(CELLS)
+    X = np.zeros((n, 4, Q_IN), dtype=np.float32)
+    legal = np.zeros((n, 4), dtype=bool)
+    to, arrival, dots, power = (np.stack(c) for c in
+                                zip(*(_inputs(g, X[i], legal[i]) for i, g in enumerate(games))))
+
+    # escape routes: every cell Pac-Man can get to, starting in each direction, while staying
+    # ahead of all ghosts on the whole way there
+    limit = np.concatenate([arrival, np.full((n, 1), -1, np.float32)], axis=1)
+    edge = np.zeros((n, 4, nc + 1), dtype=bool)
+    gi, di = np.arange(n)[:, None], np.arange(4)[None]
+    edge[gi, di, to] = legal & (limit[gi, to] > 1)
+    seen = edge.copy()
+    when = np.where(edge, 1, 99).astype(np.float32)
+    longest = edge.any(axis=2).astype(np.float32)
+    for t in range(2, LOOKAHEAD + 1):
+        new = np.zeros_like(edge)
+        new[:, :, :nc] = (edge[:, :, NBR_PAD[:, 0]] | edge[:, :, NBR_PAD[:, 1]] |
+                          edge[:, :, NBR_PAD[:, 2]] | edge[:, :, NBR_PAD[:, 3]])
+        new &= ~seen & (limit > t)[:, None]
+        if not new.any():
+            break
+        seen |= new
+        when[new] = t
+        longest[new.any(axis=2)] = t
+        edge = new
+    safe, when, dots, power = seen[:, :, :nc], when[:, :, :nc], dots[:, None], power[:, None]
+    lead = np.where(safe, np.minimum(arrival[:, None], 40) - when, 0)       # steps ahead of the ghosts
+    X[:, :, 46] = safe.sum(axis=2) / 80
+    X[:, :, 47] = longest / LOOKAHEAD
+    X[:, :, 48] = (safe & dots).sum(axis=2) / 40
+    first_dot = np.where(dots, when, 99).min(axis=2)
+    X[:, :, 49] = 1 / (1 + first_dot)
+    X[:, :, 50] = 1 / (1 + np.where(power, when, 99).min(axis=2))
+    X[:, :, 51] = (safe & JUNCTION).sum(axis=2) / 20
+    X[:, :, 52] = lead.max(axis=2) / 20
+    X[:, :, 53] = np.where(JUNCTION, lead, 0).max(axis=2) / 20
+    X[:, :, 54] = np.where(dots, lead, 0).max(axis=2) / 20
+    X[:, :, 55] = (first_dot == first_dot.min(axis=1, keepdims=True)) & (first_dot < 99)
+    X[:, :, 56] = safe.any(axis=2)
+    return X, legal
+
+
+# --------------------------------------------------------------------------
 # Neural networks & evolution
 # --------------------------------------------------------------------------
 def _layout_genes():
@@ -800,19 +952,13 @@ class Renderer:
 
     def _draw_hud(self, gen, info):
         pg, scr = self.pg, self.screen
-        alive = gen.alive_count
-        fits = gen.fitness()
-        secs = gen.t / STEP_HZ
-        top = max(g.level for g in gen.games)
-        l1 = (f"Generation {info['gen']:<4d}  time {secs:5.1f}s   alive {alive:2d}/{len(gen.games)}   top level {top}   "
-              f"speed {info['speed_label']}{'  [PAUSED]' if info['paused'] else ''}")
-        l2 = (f"best now {fits.max():7.1f}   avg now {fits.mean():7.1f}   "
-              f"last gen best/avg {info['last_best']:7.1f}/{info['last_avg']:7.1f}   all-time best {info['all_best']:7.1f}")
-        l3 = "1-5 speed | SPACE pause | N next generation | S save best brain | ESC quit"
+        l1, l2 = gen.hud()
+        l1 += f"   speed {info['speed_label']}{'  [PAUSED]' if info['paused'] else ''}"
+        l3 = "1-5 speed | SPACE pause | E switch engine | N next generation | S save best brain | ESC quit"
         for i, (t, col) in enumerate([(l1, (255, 235, 0)), (l2, (220, 220, 220)), (l3, (120, 130, 150))]):
             scr.blit(self._text("h%d" % i, t, self.font, col), (10, 6 + i * 20))
 
-        hist = info["history"]
+        hist = gen.history
         gx, gy, gw, gh_ = self.width - 330, 8, 316, 56
         pg.draw.rect(scr, (20, 22, 34), (gx, gy, gw, gh_))
         if len(hist) >= 2:
@@ -853,28 +999,161 @@ def initial_population(rng, resume):
     return pop
 
 
-def run_headless(gens, resume):
-    rng = np.random.default_rng()
-    pop = initial_population(rng, resume)
-    _, all_best = load_brain()                          # only a better brain replaces the saved one
-    for n in range(1, gens + 1):
-        t0 = time.perf_counter()
-        gen = Generation(pop, random.randrange(1 << 30))
-        while not gen.done:
-            gen.step()
-        fit = gen.fitness()
+class EvolutionEngine:
+    """Engine 1: generations of 50 small brains, bred from the best ones."""
+
+    def __init__(self, resume):
+        self.rng = np.random.default_rng()
+        self.best_genome, self.record = load_brain()    # only a better brain replaces the saved one
+        self.history = []                               # (best, average) fitness of each generation
+        self.round = 1
+        self._start(initial_population(self.rng, resume))
+
+    def _start(self, pop):
+        self.gen = Generation(pop, random.randrange(1 << 30))
+        self.fresh = True                               # all games are new: redraw everything
+
+    @property
+    def games(self):
+        return self.gen.games
+
+    def step(self):
+        """One step of all games.  True if it ended the generation."""
+        if self.gen.done:
+            self.next_round()
+            return True
+        self.gen.step()
+        return False
+
+    def next_round(self):
+        fit = self.gen.fitness()
         b = int(fit.argmax())
-        if fit[b] > all_best:
-            all_best = float(fit[b])
-            save_brain(pop[b], all_best)
-        best = gen.games[b]
-        print(f"gen {n:3d}  best {fit.max():7.1f}  avg {fit.mean():6.1f}  "
-              f"pellets {best.pellets_eaten:3d} ghosts {best.ghosts_eaten}  steps {gen.t:3d}  "
-              f"{time.perf_counter() - t0:4.1f}s")
-        pop = evolve(pop, fit, rng)
+        if fit[b] > self.record:
+            self.record, self.best_genome = float(fit[b]), self.gen.pop[b].copy()
+            self.save()
+        best = self.games[b]
+        self.summary = (f"gen {self.round:3d}  best {fit.max():7.1f}  avg {fit.mean():6.1f}  "
+                        f"pellets {best.pellets_eaten:3d} ghosts {best.ghosts_eaten}  steps {self.gen.t:3d}")
+        self.history.append((float(fit.max()), float(fit.mean())))
+        self.round += 1
+        self._start(evolve(self.gen.pop, fit, self.rng))
+
+    def save(self):
+        if self.best_genome is not None:
+            save_brain(self.best_genome, self.record)
+
+    def hud(self):
+        fits = self.gen.fitness()
+        last = self.history[-1] if self.history else (0, 0)
+        return (f"Engine 1: evolution   generation {self.round:<4d} time {self.gen.t / STEP_HZ:5.1f}s   "
+                f"alive {self.gen.alive_count:2d}/{len(self.games)}   top level {max(g.level for g in self.games)}",
+                f"best now {fits.max():7.1f}   avg now {fits.mean():7.1f}   "
+                f"last gen best/avg {last[0]:7.1f}/{last[1]:7.1f}   all-time best {self.record:7.1f}")
 
 
-def run_gui(resume):
+class BackpropEngine:
+    """Engine 2: one network plays all games and learns from them by backpropagation."""
+
+    def __init__(self, resume):
+        self.rng = np.random.default_rng()
+        self.ppo = PPO(Q_IN, 4, self.rng)
+        self.record, self.best_params = 0.0, None
+        if os.path.exists(PPO_FILE):
+            with np.load(PPO_FILE) as data:
+                self.record = float(data["record"])
+                self.best_params = [data[f"p{i}"] for i in range(len(self.ppo.params))]
+            if resume:
+                for p, q in zip(self.ppo.params, self.best_params):
+                    p[...] = q
+                print("resumed from", PPO_FILE)
+        self.history = []                               # (best, average) score of each round
+        self.round = 1
+        self.finished = deque(maxlen=RECORD_GAMES)      # scores of the latest games
+        self.round_scores = []
+        self.n_finished = 0
+        self.games = [self._new_game() for _ in range(POP)]
+        self.fresh = True
+        self.inputs = net_inputs(self.games)
+        self.learning = None
+
+    def _new_game(self):
+        g = Game(int(self.rng.integers(1 << 30)))
+        g.refilled = True                               # tells the renderer to draw the whole maze
+        return g
+
+    def step(self):
+        """One step of all games (False), or a bit of learning (None; True when that is done)."""
+        if self.learning is not None:
+            for _ in self.learning:
+                return None
+            self.learning = None
+            self._end_round()
+            return True
+        x, legal = self.inputs
+        actions, logp = self.ppo.act(x, legal)
+        reward = np.zeros(len(self.games), dtype=np.float32)
+        done = np.zeros(len(self.games), dtype=bool)
+        for i, g in enumerate(self.games):
+            score, level = g.score, g.level
+            g.step(int(actions[i]))
+            reward[i] = g.score - score + LEVEL_REWARD * (g.level - level)
+            if not g.alive:
+                reward[i] += DEATH_REWARD
+                done[i] = True
+                self.finished.append(g.score)
+                self.round_scores.append(g.score)
+                self.n_finished += 1
+                self.games[i] = self._new_game()
+        self.inputs = net_inputs(self.games)
+        if self.ppo.remember(x, legal, actions, logp, reward / 1000, done):
+            self.learning = self.ppo.learn(self.inputs[0])
+        return False
+
+    def _end_round(self):
+        avg = self.average
+        if len(self.finished) == RECORD_GAMES and avg > self.record:
+            self.record, self.best_params = avg, [p.copy() for p in self.ppo.params]
+            self.save()
+        if self.round_scores:
+            self.history.append((float(max(self.round_scores)), float(np.mean(self.round_scores))))
+        last = self.history[-1] if self.history else (0, 0)
+        self.summary = (f"round {self.round:4d}  best {last[0]:7.0f}  avg {last[1]:6.0f}  "
+                        f"avg of last {len(self.finished)} games {avg:6.0f}  games {self.n_finished}")
+        self.round_scores = []
+        self.round += 1
+
+    @property
+    def average(self):
+        return float(np.mean(self.finished)) if self.finished else 0.0
+
+    def next_round(self):
+        pass                                            # rounds have a fixed length here
+
+    def save(self):
+        if self.best_params is not None:
+            np.savez(PPO_FILE, record=self.record, **{f"p{i}": p for i, p in enumerate(self.best_params)})
+
+    def hud(self):
+        last = self.history[-1] if self.history else (0, 0)
+        return (f"Engine 2: backpropagation   round {self.round:<4d} games played {self.n_finished:5d}   "
+                f"top level {max(g.level for g in self.games)}{'   learning' if self.learning else ''}",
+                f"avg of last {len(self.finished)} games {self.average:7.1f}   "
+                f"last round best/avg {last[0]:7.1f}/{last[1]:7.1f}   best average {self.record:7.1f}")
+
+
+ENGINES = {1: EvolutionEngine, 2: BackpropEngine}
+
+
+def run_headless(rounds, resume, engine):
+    eng = ENGINES[engine](resume)
+    for _ in range(rounds):
+        t0 = time.perf_counter()
+        while not eng.step():
+            pass
+        print(f"{eng.summary}  {time.perf_counter() - t0:4.1f}s", flush=True)
+
+
+def run_gui(resume, engine):
     try:
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
@@ -885,26 +1164,16 @@ def run_gui(resume):
     ren = Renderer(pg)
     clock = pg.time.Clock()
 
-    rng = np.random.default_rng()
-    pop = initial_population(rng, resume)
+    engines = {engine: ENGINES[engine](resume)}         # the other one is made when first needed
+    eng = engines[engine]
 
     speeds = {pg.K_1: 1, pg.K_2: 2, pg.K_3: 5, pg.K_4: 20, pg.K_5: None}
     speed = 1
     paused = False
     step_dt = 1.0 / STEP_HZ
     accum = 0.0
+    info = {}
 
-    info = dict(gen=1, last_best=0.0, last_avg=0.0, all_best=0.0, history=[], speed_label="1x",
-                paused=False)
-    all_best_genome, info["all_best"] = load_brain()    # only a better brain replaces the saved one
-
-    def start(pop):
-        g = Generation(pop, random.randrange(1 << 30))
-        ren.new_generation(g)
-        return g
-
-    gen = start(pop)
-    force_end = False
     running = True
     while running:
         frame_dt = clock.tick(0 if speed is None and not paused else 60) / 1000.0      # MAX: no waiting
@@ -918,10 +1187,16 @@ def run_gui(resume):
                     speed = speeds[e.key]
                 elif e.key == pg.K_SPACE:
                     paused = not paused
+                elif e.key == pg.K_e:
+                    engine = 3 - engine
+                    if engine not in engines:
+                        engines[engine] = ENGINES[engine](resume)
+                    eng = engines[engine]
+                    eng.fresh = True
                 elif e.key == pg.K_n:
-                    force_end = True
-                elif e.key == pg.K_s and all_best_genome is not None:
-                    save_brain(all_best_genome, info["all_best"])
+                    eng.next_round()
+                elif e.key == pg.K_s:
+                    eng.save()
 
         info["speed_label"] = "MAX" if speed is None else f"{speed}x"
         info["paused"] = paused
@@ -936,37 +1211,30 @@ def run_gui(resume):
                 n_steps = int(accum / step_dt)
                 accum -= n_steps * step_dt
                 budget = 0.045
-            while n_steps > 0 or force_end:
-                if gen.done or force_end:
-                    fit = gen.fitness()
-                    b = int(fit.argmax())
-                    if fit[b] > info["all_best"]:
-                        info["all_best"] = float(fit[b])
-                        all_best_genome = gen.pop[b].copy()
-                        save_brain(all_best_genome, info["all_best"])
-                    info["last_best"], info["last_avg"] = float(fit.max()), float(fit.mean())
-                    info["history"].append((info["last_best"], info["last_avg"]))
-                    pop = evolve(gen.pop, fit, rng)
-                    info["gen"] += 1
-                    gen = start(pop)
-                    force_end = False
-                    break
-                gen.step()
-                n_steps -= 1
-                if time.perf_counter() - t0 > budget:
+            while n_steps > 0:
+                result = eng.step()
+                if result is not None:                  # None: learned a bit, the games stood still
+                    n_steps -= 1
+                if result or time.perf_counter() - t0 > budget:
                     break
 
-        ren.draw(gen, info)
+        if eng.fresh:
+            ren.new_generation(eng)
+            eng.fresh = False
+        ren.draw(eng, info)
         pg.display.flip()
     pg.quit()
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Neuroevolution Pac-Man")
-    ap.add_argument("--resume", action="store_true", help="seed the population from best_brain.npy")
-    ap.add_argument("--headless", type=int, metavar="GENS", help="train without a window for GENS generations")
+    ap.add_argument("--resume", action="store_true", help="go on from the saved brain")
+    ap.add_argument("--engine", type=int, choices=(1, 2), default=1,
+                    help="1 = evolution (default), 2 = backpropagation")
+    ap.add_argument("--headless", type=int, metavar="ROUNDS",
+                    help="train without a window for this many generations (engine 2: rounds)")
     args = ap.parse_args()
     if args.headless:
-        run_headless(args.headless, args.resume)
+        run_headless(args.headless, args.resume, args.engine)
     else:
-        run_gui(args.resume)
+        run_gui(args.resume, args.engine)

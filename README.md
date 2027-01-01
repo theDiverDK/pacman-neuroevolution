@@ -34,6 +34,9 @@ surviving, which beats dying late. Routes that are equal on that are compared by
 plus the value of the position where they end. The longer Pac-Man has gone without food, the more the
 distance to the nearest dot counts, so that the last dots of a level get eaten in time.
 
+The games are shared out among 8 processes (fewer on a computer with fewer cores; `--workers N` to
+change it), which makes this 3-4 times as fast. The plans are the same as with one process.
+
 **The network** (45 -> 128 -> 64 -> 1, ReLU) predicts that value: the reward still to come. It sees
 5 numbers per ghost and 25 about the rest, such as safe cells, dots left, timers and level. It is
 trained with hand-written backpropagation (TD(lambda)) on the games it plays.
@@ -52,7 +55,7 @@ networks for 110 rounds gave 13 deaths in 3,954 levels with it and 44 in 3,941 w
 a shorter time. `--play` shows the saved network without changing it.
 
 **Results.** Four networks trained from scratch for 330 rounds (13-14 minutes each, before the steadier
-training was added) then played 96 games from level 1 without learning: 91 of them (95 %) cleared the
+training and the extra processes were added) then played 96 games from level 1 without learning: 91 of them (95 %) cleared the
 first 50 levels on one life, with an average score of about 137,000. The other five were lost on
 levels 6-11. A saved brain of engine 1 got to level 1.4 and about 4,100 points on average over 200
 games. From level 21 on the ghosts never turn blue, so everything is predictable.

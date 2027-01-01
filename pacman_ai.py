@@ -36,7 +36,7 @@ import numpy as np
 
 from backprop import Network, ValueLearner
 from game import (CELLS, DOOR_X, DOOR_Y, FLASH_SECS, G_EYES, H, PAC_DIRS, W, WALL, Game)
-from lookahead import N_INPUTS, REWARD_DEATH, Planner, inputs, reward
+from lookahead import N_INPUTS, REWARD_DEATH, ParallelPlanner, Planner, inputs, reward
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -415,12 +415,13 @@ class LookaheadEngine:
     """Engine 2: plans ahead with the real game rules.  A network trained by backpropagation
     judges where each plan ends."""
 
-    def __init__(self, resume, play=False):
+    def __init__(self, resume, play=False, workers=1):
         self.play = play                                # only play, with the saved network
         self.rng = np.random.default_rng()
         self.learner = ValueLearner(N_INPUTS, POP, self.rng, lr=LEARNING_RATE)
         self.steady = Network(self.learner.net.sizes, self.rng)     # the average, which plays
-        self.planner = Planner(self.steady, self.rng)
+        self.planner = (ParallelPlanner(self.steady, self.rng, workers) if workers > 1
+                        else Planner(self.steady, self.rng))
         self.saved_rounds = 0                           # how long the saved network has been trained
         self.trained = 0
         if os.path.exists(NET_FILE):
@@ -458,6 +459,7 @@ class LookaheadEngine:
             rate = max(AVERAGE, 1 / self.trained)       # a plain average at first
             for p, q in zip(self.steady.params, self.learner.net.params):
                 p += rate * (q - p)
+            self.planner.net_changed()
             if self.trained % 10 == 0:
                 self.save()
             self._end_round()
@@ -527,7 +529,7 @@ def run_headless(rounds, eng):
         print(f"{eng.summary}  {time.perf_counter() - t0:4.1f}s", flush=True)
 
 
-def run_gui(resume, engine, play=False):
+def run_gui(resume, engine, play=False, workers=1):
     try:
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
@@ -539,7 +541,7 @@ def run_gui(resume, engine, play=False):
     clock = pg.time.Clock()
 
     def make(n):
-        return LookaheadEngine(resume, play) if n == 2 else EvolutionEngine(resume)
+        return LookaheadEngine(resume, play, workers) if n == 2 else EvolutionEngine(resume)
 
     engines = {engine: make(engine)}                    # the other one is made when first needed
     eng = engines[engine]
@@ -611,6 +613,8 @@ if __name__ == "__main__":
     ap.add_argument("--play", action="store_true", help="engine 2: only play, with the saved network")
     ap.add_argument("--headless", type=int, metavar="ROUNDS",
                     help="train without a window for this many generations (engine 2: rounds)")
+    ap.add_argument("--workers", type=int, metavar="N", default=max(1, min(8, (os.cpu_count() or 1) - 2)),
+                    help="engine 2: processes that plan routes (default here: %(default)s)")
     args = ap.parse_args()
     if args.play and args.engine == 1:
         ap.error("--play works with engine 2 only")
@@ -618,7 +622,7 @@ if __name__ == "__main__":
         ap.error("there is no saved network yet: train one first with --engine 2")
     number = args.engine or (2 if args.play else 1)
     if args.headless:
-        run_headless(args.headless, LookaheadEngine(args.resume, args.play) if number == 2
+        run_headless(args.headless, LookaheadEngine(args.resume, args.play, args.workers) if number == 2
                      else EvolutionEngine(args.resume))
     else:
-        run_gui(args.resume, number, args.play)
+        run_gui(args.resume, number, args.play, args.workers)

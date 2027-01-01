@@ -2,9 +2,14 @@
 Looking ahead: a copy of the game rules that advances thousands of positions at once (numpy),
 and a search that uses it to try out routes.  Only blue ghosts move at random, the rest is exact.
 """
+import multiprocessing as mp
+import os
+import signal
+
 import numpy as np
 
 import game as p
+from backprop import Network
 
 DEPTH = 24                  # steps to look ahead
 WIDTH = 30                  # positions kept per game and step
@@ -322,15 +327,18 @@ class Planner:
         todo = [i for i, plan in enumerate(plans) if not plan]
         if not todo:
             return
-        paths, lengths = self.search([games[i] for i in todo], use_net)
+        paths, lengths = self.search(Sim.of([games[i] for i in todo]), use_net)
         for i, path, n in zip(todo, paths, lengths):
             commit = 1 if any(g.fright for g in games[i].ghosts) else COMMIT    # blue ghosts: less certain
             plans[i] = [int(a) for a in path[:max(1, min(commit, n))]]
 
-    def search(self, games, use_net):
+    def net_changed(self):
+        pass                                            # see ParallelPlanner
+
+    def search(self, s, use_net):
         """Best route for every game: (actions, number of steps).  Clearing the level beats
         surviving, which beats dying late; equal ones are compared by reward + network."""
-        n, s = len(games), Sim.of(games)
+        n = len(s.cell)
         game, got = np.arange(n), np.zeros(n)           # of each position: its game, reward so far
         path = np.zeros((n, self.depth), np.int8)
         best, best_path, best_len = np.full(n, -1e18), path.copy(), np.zeros(n, int)
@@ -370,3 +378,50 @@ class Planner:
             keep = keep[idx - np.maximum.accumulate(np.where(start, idx, 0)) < self.width]
             s, game, path, got = s.take(keep), game[keep], path[keep], got[keep]
         return best_path, best_len
+
+
+def _worker(pipe, sizes, seed, depth, width):
+    """A process that searches routes for the positions it is sent."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)        # Ctrl-C is handled by the main process
+    rng = np.random.default_rng(seed)
+    planner = Planner(Network(sizes, rng), rng, depth, width)
+    try:
+        while True:
+            params, sim, use_net = pipe.recv()
+            if params is not None:
+                planner.net.params = params
+            pipe.send(planner.search(sim, use_net))
+    except (EOFError, BrokenPipeError):                 # the main process is gone
+        pass
+
+
+class ParallelPlanner(Planner):
+    """Shares the games out among several processes, as the games do not affect each other."""
+
+    def __init__(self, net, rng, workers, depth=DEPTH, width=WIDTH):
+        super().__init__(net, rng, depth, width)
+        ctx = mp.get_context("spawn")
+        name = "VECLIB_MAXIMUM_THREADS", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"
+        before = {k: os.environ.get(k) for k in name}
+        os.environ.update({k: "1" for k in name})       # one thread per process is enough
+        self.pipes = []
+        for seed in rng.integers(1 << 30, size=workers):
+            pipe, end = ctx.Pipe()
+            ctx.Process(target=_worker, args=(end, net.sizes, int(seed), depth, width), daemon=True).start()
+            end.close()
+            self.pipes.append(pipe)
+        for k, v in before.items():
+            os.environ.pop(k) if v is None else os.environ.update({k: v})
+        self.net_changed()
+
+    def net_changed(self):
+        """Call this when the network has learned: the workers have their own copies."""
+        self.outdated = set(range(len(self.pipes)))
+
+    def search(self, s, use_net):
+        parts = np.array_split(np.arange(len(s.cell)), min(len(self.pipes), len(s.cell)))
+        for w, part in enumerate(parts):
+            self.pipes[w].send((self.net.params if w in self.outdated else None, s.take(part), use_net))
+            self.outdated.discard(w)
+        answers = [self.pipes[w].recv() for w in range(len(parts))]
+        return tuple(np.concatenate(a) for a in zip(*answers))

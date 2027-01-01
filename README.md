@@ -10,6 +10,7 @@ pip install -r requirements.txt
 python pacman_ai.py                 # watch it train
 python pacman_ai.py --headless 100  # train without a window
 python pacman_ai.py --engine 2      # start with engine 2 (look-ahead)
+python pacman_ai.py --play          # watch engine 2's saved network, no learning
 python pacman_ai.py --resume        # go on from the saved brain (works with both engines)
 ```
 
@@ -42,17 +43,22 @@ Rewards: dot 0.01, cleared level 1, ghosts 0.1 per 1000 points, death -2.
 the average level of the 50 running games, and *top level* is the highest level a single game has
 reached. A round is 64 steps of all games followed by some learning.
 
-**Saving.** The network is saved every 10 rounds, and only replaces one that was trained for a
-shorter time.
+**Steady training.** The learning rate falls the longer the network has been trained, and the games
+are played by a moving average of the trained network. Without this, a round of learning now and then
+made the network worse for a while, and many games were lost at once. Continuing from four trained
+networks for 110 rounds gave 13 deaths in 3,954 levels with it and 44 in 3,941 without.
 
-**Results.** Four training runs from scratch, 330 rounds (13-14 minutes) each: the best single game
-reached level 54, 52, 52 and 38, on one life. That is the best of 50 games; the average running game
-was on level 14-27 at the end, and 3-5 games were lost per 100 cleared levels. A saved brain of engine 1 got to
-level 1.4 on average over 200 games. From level 21 on the ghosts never turn blue, so everything is
-predictable.
+**Saving.** The averaged network is saved every 10 rounds, and only replaces one that was trained for
+a shorter time. `--play` shows the saved network without changing it.
+
+**Results.** Four networks trained from scratch for 330 rounds (13-14 minutes each, before the steadier
+training was added) then played 96 games from level 1 without learning: 91 of them (95 %) cleared the
+first 50 levels on one life, with an average score of about 137,000. The other five were lost on
+levels 6-11. A saved brain of engine 1 got to level 1.4 and about 4,100 points on average over 200
+games. From level 21 on the ghosts never turn blue, so everything is predictable.
 
 Most of the strength comes from planning; the network adds to it. Deaths per level, each measured
-in one short run on levels 1-18:
+in one short run on levels 1-18 with an early version:
 
 | Steps ahead | Handwritten evaluation | Network |
 |---|---|---|

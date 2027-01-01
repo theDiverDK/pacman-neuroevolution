@@ -23,6 +23,7 @@ Controls
 
 Run:   python pacman_ai.py            (add --resume to go on from the saved brain)
        python pacman_ai.py --engine 2      (start with engine 2)
+       python pacman_ai.py --play          (watch the saved network of engine 2, no learning)
        python pacman_ai.py --headless 30   (train 30 generations/rounds, no window)
 """
 import argparse
@@ -33,7 +34,7 @@ import time
 
 import numpy as np
 
-from backprop import ValueLearner
+from backprop import Network, ValueLearner
 from game import (CELLS, DOOR_X, DOOR_Y, FLASH_SECS, G_EYES, H, PAC_DIRS, W, WALL, Game)
 from lookahead import N_INPUTS, REWARD_DEATH, Planner, inputs, reward
 
@@ -58,6 +59,9 @@ SAVE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "best_brain
 # Engine 2 (looking ahead + backpropagation)
 NET_FILE = os.path.join(os.path.dirname(SAVE_FILE), "best_lookahead.npz")
 ROUND_STEPS = 64            # steps of all games between two rounds of learning
+LEARNING_RATE = 1e-3
+LR_HALF = 50                # rounds after which the learning rate is halved (then a third, ...)
+AVERAGE = 0.05              # the games are played by a moving average of the trained network
 
 # --------------------------------------------------------------------------
 # Neural networks & evolution
@@ -411,20 +415,23 @@ class LookaheadEngine:
     """Engine 2: plans ahead with the real game rules.  A network trained by backpropagation
     judges where each plan ends."""
 
-    def __init__(self, resume):
+    def __init__(self, resume, play=False):
+        self.play = play                                # only play, with the saved network
         self.rng = np.random.default_rng()
-        self.learner = ValueLearner(N_INPUTS, POP, self.rng)
-        self.planner = Planner(self.learner.net, self.rng)
+        self.learner = ValueLearner(N_INPUTS, POP, self.rng, lr=LEARNING_RATE)
+        self.steady = Network(self.learner.net.sizes, self.rng)     # the average, which plays
+        self.planner = Planner(self.steady, self.rng)
         self.saved_rounds = 0                           # how long the saved network has been trained
         self.trained = 0
         if os.path.exists(NET_FILE):
             with np.load(NET_FILE) as data:
                 self.saved_rounds = int(data["rounds"])
-                if resume:
+                if resume or play:
                     self.trained = self.saved_rounds
                     for i, p in enumerate(self.learner.net.params):
                         p[...] = data[f"p{i}"]
-                    print("resumed from", NET_FILE)
+                    print("loaded", NET_FILE)
+        self.steady.copy_from(self.learner.net)
         self.history = []                               # (best, average) score after each round
         self.round = 1
         self.deaths = self.cleared = 0
@@ -434,6 +441,7 @@ class LookaheadEngine:
         self.fresh = True
         self.x = inputs(self.games)
         self.learning = None
+        self.played = 0                                 # steps
 
     def _new_game(self):
         g = Game(int(self.rng.integers(1 << 30)))
@@ -446,6 +454,12 @@ class LookaheadEngine:
             for _ in self.learning:
                 return None
             self.learning = None
+            self.trained += 1
+            rate = max(AVERAGE, 1 / self.trained)       # a plain average at first
+            for p, q in zip(self.steady.params, self.learner.net.params):
+                p += rate * (q - p)
+            if self.trained % 10 == 0:
+                self.save()
             self._end_round()
             return True
         self.planner.plan(self.games, self.plans, use_net=self.trained > 0)
@@ -465,17 +479,21 @@ class LookaheadEngine:
                 dead[i] = True
                 self.deaths += 1
                 self.games[i], self.plans[i] = self._new_game(), []
+        self.played += 1
+        if self.play:
+            if self.played % ROUND_STEPS:
+                return False
+            self._end_round()
+            return True
         x, self.x = self.x, inputs(self.games)
         if self.learner.remember(x, rewards, dead) >= ROUND_STEPS:
+            self.learner.opt.lr = LEARNING_RATE / (1 + self.trained / LR_HALF)
             self.learning = self.learner.learn(self.x)
         return False
 
     def _end_round(self):
         scores = [g.score for g in self.games]
         self.history.append((float(max(scores)), float(np.mean(scores))))
-        self.trained += 1
-        if self.trained % 10 == 0:
-            self.save()
         self.summary = (f"round {self.round:4d}  level now {self.level:5.2f}  top {self.top_level:3d}  "
                         f"levels cleared {self.cleared:5d}  deaths {self.deaths:4d}")
         self.round += 1
@@ -491,21 +509,17 @@ class LookaheadEngine:
         """Only a longer trained network replaces the saved one."""
         if self.trained > self.saved_rounds:
             self.saved_rounds = self.trained
-            np.savez(NET_FILE, rounds=self.trained, **{f"p{i}": p for i, p in enumerate(self.learner.net.params)})
+            np.savez(NET_FILE, rounds=self.trained, **{f"p{i}": p for i, p in enumerate(self.steady.params)})
 
     def hud(self):
         scores = [g.score for g in self.games]
-        return (f"Engine 2: look-ahead + backpropagation   round {self.round:<4d} "
+        return (f"Engine 2: look-ahead {'(playing only)' if self.play else '+ backpropagation'}   round {self.round:<4d} "
                 f"level now {self.level:5.2f}   top level {self.top_level}{'   learning' if self.learning else ''}",
                 f"levels cleared {self.cleared:5d}   deaths {self.deaths:4d}   "
                 f"score now best/avg {max(scores):7d}/{np.mean(scores):9.1f}   trained {self.trained} rounds")
 
 
-ENGINES = {1: EvolutionEngine, 2: LookaheadEngine}
-
-
-def run_headless(rounds, resume, engine):
-    eng = ENGINES[engine](resume)
+def run_headless(rounds, eng):
     for _ in range(rounds):
         t0 = time.perf_counter()
         while not eng.step():
@@ -513,7 +527,7 @@ def run_headless(rounds, resume, engine):
         print(f"{eng.summary}  {time.perf_counter() - t0:4.1f}s", flush=True)
 
 
-def run_gui(resume, engine):
+def run_gui(resume, engine, play=False):
     try:
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
@@ -524,7 +538,10 @@ def run_gui(resume, engine):
     ren = Renderer(pg)
     clock = pg.time.Clock()
 
-    engines = {engine: ENGINES[engine](resume)}         # the other one is made when first needed
+    def make(n):
+        return LookaheadEngine(resume, play) if n == 2 else EvolutionEngine(resume)
+
+    engines = {engine: make(engine)}                    # the other one is made when first needed
     eng = engines[engine]
 
     speeds = {pg.K_1: 1, pg.K_2: 2, pg.K_3: 5, pg.K_4: 20, pg.K_5: None}
@@ -550,7 +567,7 @@ def run_gui(resume, engine):
                 elif e.key == pg.K_e:
                     engine = 3 - engine
                     if engine not in engines:
-                        engines[engine] = ENGINES[engine](resume)
+                        engines[engine] = make(engine)
                     eng = engines[engine]
                     eng.fresh = True
                 elif e.key == pg.K_n:
@@ -589,12 +606,19 @@ def run_gui(resume, engine):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Neuroevolution Pac-Man")
     ap.add_argument("--resume", action="store_true", help="go on from the saved brain")
-    ap.add_argument("--engine", type=int, choices=(1, 2), default=1,
+    ap.add_argument("--engine", type=int, choices=(1, 2),
                     help="1 = evolution (default), 2 = look-ahead with a network trained by backpropagation")
+    ap.add_argument("--play", action="store_true", help="engine 2: only play, with the saved network")
     ap.add_argument("--headless", type=int, metavar="ROUNDS",
                     help="train without a window for this many generations (engine 2: rounds)")
     args = ap.parse_args()
+    if args.play and args.engine == 1:
+        ap.error("--play works with engine 2 only")
+    if args.play and not os.path.exists(NET_FILE):
+        ap.error("there is no saved network yet: train one first with --engine 2")
+    number = args.engine or (2 if args.play else 1)
     if args.headless:
-        run_headless(args.headless, args.resume, args.engine)
+        run_headless(args.headless, LookaheadEngine(args.resume, args.play) if number == 2
+                     else EvolutionEngine(args.resume))
     else:
-        run_gui(args.resume, args.engine)
+        run_gui(args.resume, number, args.play)

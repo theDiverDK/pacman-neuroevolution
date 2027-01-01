@@ -9,6 +9,8 @@ import game as p
 DEPTH = 24                  # steps to look ahead
 WIDTH = 30                  # positions kept per game and step
 COMMIT = 4                  # steps to take before thinking again
+HUNGRY_AFTER = 30           # steps without food before it becomes urgent
+HUNGER = 0.0005             # penalty per step of hunger and step of distance to food
 
 # what counts, for the plans and for the network
 REWARD_DOT = 0.01
@@ -286,12 +288,22 @@ def position_inputs(s):
 N_INPUTS = 5 * 4 + 25
 
 
+def _food_distance(s):
+    """Steps to the nearest dot, or to the nearest power pellet when only those are left."""
+    food = np.where((s.left == s.power.sum(axis=1))[:, None], s.power, s.dots)
+    return np.where(food, p.DIST[s.cell], 99).min(axis=1)
+
+
+def _hunger(s):
+    """Penalty for being far from food, growing with the time since the last bite."""
+    return HUNGER * np.maximum(s.since - HUNGRY_AFTER, 0) * _food_distance(s)
+
+
 def _hint(s):
     """Rough worth of a position, to choose which ones to follow: near food, away from ghosts."""
-    food = np.where((s.left == s.power.sum(axis=1))[:, None], s.power, s.dots)
     ghost = GHOST_DIST[np.minimum(s.gp, NC - 1), s.gh, s.cell[:, None]]
     ghost = np.where((s.gs == OUT) & ~s.gf, ghost, 12).min(axis=1)
-    return 0.001 * np.minimum(ghost, 12) - 0.002 * np.where(food, p.DIST[s.cell], 99).min(axis=1)
+    return 0.001 * np.minimum(ghost, 12) - 0.002 * _food_distance(s)
 
 
 def _first_of_each(key, value):
@@ -340,7 +352,7 @@ class Planner:
                 worth = np.zeros(len(a))
                 if going.any():
                     worth[going] = self.net.forward(position_inputs(s.take(going))) * GAMMA ** self.depth
-            value = np.where(s.cleared, 1e4 + got - 0.02 * t, np.where(s.alive, 1e3 + got + worth, -1e6 + 100 * t))
+            value = np.where(s.cleared, 1e4 + got - 0.02 * t, np.where(s.alive, 1e3 + got + worth - _hunger(s), -1e6 + 100 * t))
             top = _first_of_each(game, value)
             g = game[top]                               # a longer survival replaces a shorter one
             top = top[np.where(going[top], best[g] < 5e3, value[top] > best[g])]

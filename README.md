@@ -30,7 +30,8 @@ Controls: `1`-`5` speed, `SPACE` pause, `E` switch engine, `N` next generation, 
 **Planning.** An exact copy of the game rules in numpy advances thousands of positions at once, so
 many routes can be tried before each move (only blue ghosts are random). Clearing the level beats
 surviving, which beats dying late. Routes that are equal on that are compared by what they collect
-plus the value of the position where they end.
+plus the value of the position where they end. The longer Pac-Man has gone without food, the more the
+distance to the nearest dot counts, so that the last dots of a level get eaten in time.
 
 **The network** (45 -> 128 -> 64 -> 1, ReLU) predicts that value: the reward still to come. It sees
 5 numbers per ghost and 25 about the rest, such as safe cells, dots left, timers and level. It is
